@@ -1,17 +1,19 @@
 // Moonwater Ledger — tiny synth: cast whoosh, plip, bite alarm, reel clicks,
 // splash and a coin chime. Created on first input; silent until then.
 let ctx = null;
+let muted = false;
+export function setMuted(m) { muted = m; }
 
 export function ensureAudio() {
   if (!ctx) {
     try { ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch { ctx = null; }
   }
-  if (ctx && ctx.state === 'suspended') ctx.resume();
+  if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {});
   return ctx;
 }
 
 function tone(freq, dur, type = 'sine', gain = 0.12, slideTo = null, delay = 0) {
-  if (!ctx) return;
+  if (!ctx || muted) return;
   const t0 = ctx.currentTime + delay;
   const osc = ctx.createOscillator();
   const amp = ctx.createGain();
@@ -26,7 +28,7 @@ function tone(freq, dur, type = 'sine', gain = 0.12, slideTo = null, delay = 0) 
 }
 
 function noise(dur, gain = 0.1, freq = 900, delay = 0) {
-  if (!ctx) return;
+  if (!ctx || muted) return;
   const t0 = ctx.currentTime + delay;
   const len = Math.floor(ctx.sampleRate * dur);
   const buffer = ctx.createBuffer(1, len, ctx.sampleRate);

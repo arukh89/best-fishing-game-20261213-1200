@@ -7,12 +7,15 @@
 **Moonwater Ledger** — a cross-section fishing game on Gullmere. Sky, surface
 and underwater share one frame: pick one of three spots (Reed Shallows,
 Gullmere Pier, Moonwater Deep), fish through dawn, noon, dusk and night,
-charge a cast, set the lure depth, jig until a fish circles, strike on the
-bite, then read the fight — reel on the turn and the rest, ease off during
-the surge, steer against the run. Mashing snaps the line. Eight species
-behave differently (nibble, dart, circle, dive, jump), every catch is counted
-and logged, coins buy rod, reel, line, lure and bait upgrades, and the day
-ledger tracks what the day was worth against a daily contract.
+charge a cast, set the lure depth, jig while a shadow circles the lure
+(nibbles are fake — strike only on the bite), then read the fight — reel on
+the turn and the rest, ease off during the surge, steer against the run.
+Mashing snaps the line; even careful reading carries tension risk. Eight
+species look and behave differently (nibble, dart, circle, dive, jump) and
+fill a collection log with best weights; perfect reads pay +25%. The day
+clock moves with every cast (three casts per stretch), contracts rotate and
+expire, and coins buy rod, reel, line, lure and bait upgrades — each slot a
+different job, from cast reach to which species notice the lure at night.
 
 ## Run it
 
@@ -27,10 +30,11 @@ Hand in / build the dossier (Node 22):
 mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 ```
 
-Keyboard and mouse, fully offline, no assets to load. Hold SPACE to charge a
-cast, W/S set lure depth, J jigs, SPACE strikes and reels, A/D steer,
-1/2/3 change spot, T changes the hour, B opens the tackle shop, L the species
-log, H help.
+Keyboard, mouse and touch, fully offline, no assets to load. Hold SPACE (or
+press) to charge a cast, W/S set lure depth, J jigs, SPACE strikes and reels,
+A/D steer, 1/2/3 change spot, B opens the tackle shop, L the collection log,
+H help, P pause, M mute. On-screen buttons cover shop, log, spots, lure
+depth, steering and reeling for mouse and touch players.
 
 ---
 
