@@ -1,10 +1,10 @@
-// Moonwater Ledger v3 — game loop and input. The day clock moves with
+// Moonwater Ledger v4 — game loop and input. The day clock moves with
 // every resolved cast (3 casts per stretch: dawn, noon, dusk, night),
 // contracts rotate and expire with their stretch, a shadow circles the
 // lure before the bite, and every action works by keyboard, mouse and
 // touch. Fight/interest/species rules come from sim.js — the same code
 // the headless probe runs.
-import { SPOTS, TIMES, SPECIES, GEAR, contractFor, gearStats } from './data.js';
+import { SPOTS, TIMES, SPECIES, GEAR, contractFor, gearStats, weatherFor } from './data.js';
 import {
   makeRng, pickSpecies, fishWeight, fishValue, createFight, stepFight,
   interestRate, maxLureDepth, isPerfect, biteWindow,
@@ -24,7 +24,8 @@ const s = {
   t: 0, phase: 'title', spot: 1, time: 0, day: 1, stretchCasts: 0,
   coins: 20, catches: 0, dayCatches: 0, dayWorth: 0, log: [],
   owned: { rod: 0, reel: 0, line: 0, lure: 0, bait: 0 },
-  contract: contractFor(1, 0), contractDone: false, contractStart: 0,
+  contract: contractFor(1, 0), contractDone: false, contractStart: 0, contractMisses: 0, contractFailed: false,
+  weather: weatherFor(1, 0), baitCharges: 20, castPower: 0, compact: false,
   power: 0, interest: 0, lure: null, lureDepth: 0.55,
   hooked: null, fight: null, fightPhaseLabel: '',
   ambient: [], particles: [], floaters: [], message: '', messageT: 0,
@@ -44,8 +45,9 @@ let keys = {};
 let mouseDown = false;
 let reelClickT = 0;
 
-function stats() { return gearStats(s.owned); }
-function say(msg) { s.message = msg; s.messageT = 2.6; }
+function stats() { return gearStats({ ...s.owned, baitCharges: s.baitCharges }); }
+const messageQueue = [];
+function say(msg) { if (s.message) messageQueue.push(msg); else { s.message = msg; s.messageT = 2.6; } }
 
 function spawnAmbient() {
   s.ambient = [];
@@ -108,12 +110,19 @@ function advanceClock() {
   }
   s.contract = contractFor(s.day, s.time);
   s.contractDone = false;
+  s.contractFailed = false;
+  s.contractMisses = 0;
   s.contractStart = s.catches;
+  s.weather = weatherFor(s.day, s.time);
   spawnAmbient();
 }
 
 function cast() {
-  const reach = 0.35 + s.power * 0.65 * stats().cast;
+  s.castPower = s.power;
+  if (s.baitCharges > 0) s.baitCharges -= 1;
+  // Power gates reach AND the deep shelf (landLure): a tap cast fishes
+  // the shallows, a charged cast reaches deep fish. Rod multiplies both.
+  const reach = (0.25 + 0.75 * s.power) * (0.55 + 0.45 * stats().cast);
   const tx = 470 + reach * 640;
   castAnim = { t: 0, fromX: s.rodTip.x, fromY: s.rodTip.y, toX: tx, toY: 300, reach };
   s.phase = 'casting';
@@ -127,11 +136,11 @@ function landLure() {
   biteAt = 0.78 + rng() * 0.3;
   waitTimer = 0;
   s.jigCooldown = 0;
-  s.lureDepth = Math.min(s.lureDepth, maxLureDepth(stats()));
+  s.lureDepth = Math.min(s.lureDepth, maxLureDepth(stats()) * (0.5 + 0.5 * s.castPower));
   s.lure = { x: castAnim.toX, y: 300 + s.lureDepth * 330 };
   // A shadow starts circling far out and closes in as interest grows.
   const sp = pickSpecies(rng, s.spot, s.time, s.lureDepth, stats());
-  s.shadow = { sp, angle: rng() * Math.PI * 2, dist: 190 };
+  s.shadow = { sp, angle: rng() * Math.PI * 2, dist: 190, legendary: sp.value >= 24 && rng() < 0.1 };
   splash(s.lure.x, 300, 20);
   bubbles(s.lure.x, s.lure.y, 6);
   sfx.plip();
@@ -152,10 +161,11 @@ function hookFish() {
   const sp = s.hooked.sp;
   const weight = fishWeight(rng, sp);
   s.fight = createFight(sp, weight, stats(), rng, castAnim ? castAnim.reach : 0.7);
+  s.fight.legendary = !!(s.shadow && s.shadow.legendary);
   s.phase = 'fight';
   sfx.hook();
   say(`${sp.name} on! Read the surge.`);
-  s.hint = 'Hold SPACE / REEL on turn & rest · ease off on surge · A/D steer';
+  s.hint = 'REEL on turn/rest · ease surge · A/D steer';
 }
 
 function landFish() {
@@ -163,7 +173,7 @@ function landFish() {
   const { sp, weight } = f;
   const perfect = isPerfect(f);
   const base = fishValue(sp, weight);
-  const value = perfect ? Math.round(base * 1.25) : base;
+  const value = Math.round(base * (perfect ? 1.25 : 1) * (f.legendary ? 2 : 1));
   const isNew = !s.collection[sp.id];
   const isRecord = !s.best[sp.id] || weight > s.best[sp.id];
   s.collection[sp.id] = (s.collection[sp.id] || 0) + 1;
@@ -172,8 +182,8 @@ function landFish() {
   s.dayCatches += 1;
   s.coins += value;
   s.dayWorth += value;
-  s.log.push({ n: s.catches, name: sp.name, weight, value });
-  s.catchCard = { sp, weight, value, perfect, isNew, isRecord };
+  s.log.push({ n: s.catches, name: sp.name, weight, value, day: s.day });
+  s.catchCard = { sp, weight, value, perfect, isNew, isRecord, legendary: !!f.legendary };
   s.phase = 'caught';
   s.hooked = { sp, x: 430, y: 268, dir: 1 }; // landed in the world, by the pier
   s.lineTo = { x: 386, y: 260 };
@@ -193,7 +203,8 @@ function checkContract(sp, value) {
   const speciesCount = new Set(stretchLog.map((e) => e.name)).size;
   const done = (c.kind === 'count' && stretchLog.length >= c.goal)
     || (c.kind === 'value' && value >= c.goal)
-    || (c.kind === 'species' && speciesCount >= c.goal);
+    || (c.kind === 'species' && speciesCount >= c.goal)
+    || (c.kind === 'clean' && stretchLog.length >= c.goal && s.contractMisses === 0);
   if (done) {
     s.contractDone = true;
     s.coins += c.bonus;
@@ -203,6 +214,8 @@ function checkContract(sp, value) {
 }
 
 function loseFish(reason) {
+  s.contractMisses += 1;
+  if (s.contract.kind === 'clean') s.contractFailed = true;
   if (reason === 'snapped') sfx.snap(); else sfx.plip();
   say(reason === 'snapped' ? 'Line snapped — ease off on the surge!'
     : reason === 'escaped' ? 'It ran the line out…' : 'It shook free…');
@@ -231,7 +244,7 @@ function update(dt) {
   s.t += dt;
   if (s.messageT > 0) s.messageT -= dt;
   if (s.deniedT > 0) s.deniedT -= dt;
-  if (s.messageT <= 0) s.message = '';
+  if (s.messageT <= 0) { s.message = messageQueue.shift() || ''; if (s.message) s.messageT = 2.6; }
   for (const f of s.ambient) {
     f.x += f.dir * f.speed * dt;
     f.y += Math.sin(s.t * 1.4 + f.seed) * 7 * dt;
@@ -270,7 +283,7 @@ function update(dt) {
     s.lure.x += Math.sin(s.t * 1.8) * 9 * dt;
     jigBoost = Math.max(0, jigBoost - dt);
     s.interest = Math.min(1.15, s.interest
-      + interestRate(stats(), s.spot, s.lureDepth, jigBoost > 0) * dt);
+      + interestRate(stats(), s.spot, s.lureDepth, jigBoost > 0, s.weather.biteMul) * dt);
     if (s.shadow) {
       s.shadow.angle += dt * (0.9 + s.interest * 1.6);
       s.shadow.dist = 200 - Math.min(1, s.interest / biteAt) * 150;
@@ -292,6 +305,9 @@ function update(dt) {
       // Missed strike: interest halves, the shadow veers off but stays
       // temptable. No clock advance, no full reset (v3 pacing fix).
       s.interest = biteAt / 2;
+      waitTimer = 0; // tempt-back gets a fresh window, no 34s bite loop
+      s.contractMisses += 1;
+      if (s.contract.kind === 'clean') s.contractFailed = true;
       s.phase = 'waiting';
       s.hooked = null;
       if (s.shadow) s.shadow.dist = 200;
@@ -330,9 +346,11 @@ function press() {
   ensureAudio();
   if (s.paused) return;
   if (s.phase === 'title') { toAim(); return; }
-  if (s.phase === 'aim') { s.phase = 'charging'; s.power = 0; s.hint = 'Release to cast — farther reaches deeper fish'; }
+  if (s.phase === 'aim') { s.phase = 'charging'; s.power = 0; s.hint = 'Release to cast — a full charge reaches the deep shelf'; }
   else if (s.phase === 'waiting') {
     if (s.nibbleT > 0) { // struck at a fake nibble: spooked
+      s.contractMisses += 1;
+      if (s.contract.kind === 'clean') s.contractFailed = true;
       s.interest = Math.max(0.05, s.interest - 0.18);
       s.nibbleT = 0;
       say('Just a nibble — spooked it!');
@@ -346,7 +364,14 @@ function release() {
   if (s.phase === 'charging') cast();
 }
 
+function buyRefill() {
+  if (s.paused) return;
+  if (s.coins < 50) { sfx.denied(); say(`Need 50 coins for a bait refill — you have ${s.coins}.`); return; }
+  s.coins -= 50; s.baitCharges += 10; sfx.buy();
+  say(`Bait tin refilled: ${s.baitCharges} casts of bait.`);
+}
 function buySelected(index = s.shopIndex) {
+  if (s.paused) return;
   const g = GEAR[index];
   const tier = s.owned[g.id] || 0;
   const next = g.tiers[tier + 1];
@@ -363,11 +388,15 @@ function buySelected(index = s.shopIndex) {
   say(`${next.name} equipped!`);
 }
 
+const SAFE_PHASES = ['title', 'aim', 'caught'];
 function openPanel(phase) {
+  // Panels never cancel a live cast: mid waiting/bite/fight the shop
+  // stays shut, so a shadow cannot be rerolled for free.
+  if (!SAFE_PHASES.includes(s.phase)) { say('Not while a cast is live!'); return; }
   s.phase = phase;
   s.catchCard = null;
 }
-function closePanel() { toAim(); }
+function closePanel() { if (['shop', 'log', 'help'].includes(s.phase)) toAim(); }
 
 function setSpot(i) {
   s.spot = i;
@@ -395,6 +424,7 @@ function onKey(e, down) {
     if (k === 'arrowup' || k === 'w') s.shopIndex = (s.shopIndex + GEAR.length - 1) % GEAR.length;
     if (k === 'arrowdown' || k === 's') s.shopIndex = (s.shopIndex + 1) % GEAR.length;
     if (k === 'enter') buySelected();
+    if (k === 'r') buyRefill();
     if (k === 'b' || k === 'escape') closePanel();
     return;
   }
@@ -414,59 +444,67 @@ function onKey(e, down) {
 
 addEventListener('keydown', (e) => { if (!e.repeat) onKey(e, true); });
 addEventListener('keyup', (e) => onKey(e, false));
-addEventListener('blur', () => { keys = {}; mouseDown = false; s.steerTouch = 0; s.reelTouch = false; });
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { keys = {}; mouseDown = false; }
-});
+function onBlur() {
+  keys = {}; mouseDown = false; s.steerTouch = 0; s.reelTouch = false;
+  activePointers.clear();
+  if (s.phase === 'charging') { s.phase = 'aim'; s.power = 0; }
+  if (['casting', 'waiting', 'bite', 'fight'].includes(s.phase) && !s.paused) {
+    s.paused = true; say('Paused — tab lost focus');
+  }
+}
+addEventListener('blur', onBlur);
+document.addEventListener('visibilitychange', () => { if (document.hidden) onBlur(); });
 
-// ---- pointer: mouse + touch share one path, buttons from render.js ----
+// ---- pointer: Pointer Events, one entry per pointerId, so steer and
+// reel can be held by two fingers at once. Buttons from render.js. ----
+const activePointers = new Map(); // pointerId -> action | 'press'
 function canvasPos(e) {
   const r = canvas.getBoundingClientRect();
-  const cx = e.touches ? e.touches[0].clientX : e.clientX;
-  const cy = e.touches ? e.touches[0].clientY : e.clientY;
-  return { x: (cx - r.left) * (1280 / r.width), y: (cy - r.top) * (720 / r.height) };
+  return { x: (e.clientX - r.left) * (1280 / r.width), y: (e.clientY - r.top) * (720 / r.height) };
 }
-
 function buttonAt(x, y) {
   return UI_BUTTONS(s).find((b) => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h);
 }
-
+function syncPointerState() {
+  const actions = [...activePointers.values()];
+  s.steerTouch = actions.includes('steerL') ? -1 : actions.includes('steerR') ? 1 : 0;
+  s.reelTouch = actions.includes('reel');
+  mouseDown = actions.includes('press');
+}
 function pointerDown(e) {
   ensureAudio();
   const { x, y } = canvasPos(e);
   const b = buttonAt(x, y);
+  if (s.paused && (!b || b.action !== 'pause')) return; // no buying while paused
   if (b) {
+    activePointers.set(e.pointerId, b.action);
     if (b.action === 'shop') openPanel('shop');
     else if (b.action === 'log') openPanel('log');
     else if (b.action === 'help') openPanel('help');
     else if (b.action === 'close') closePanel();
     else if (b.action.startsWith('spot')) { setSpot(Number(b.action.slice(4))); if (s.phase !== 'aim') toAim(); }
+    else if (b.action === 'buy5') buyRefill();
     else if (b.action.startsWith('buy')) { s.shopIndex = Number(b.action.slice(3)); buySelected(); }
     else if (b.action === 'depthUp') s.lureDepth = Math.max(0.08, s.lureDepth - 0.12);
-    else if (b.action === 'depthDown') s.lureDepth = Math.min(maxLureDepth(stats()), s.lureDepth + 0.12);
-    else if (b.action === 'steerL') s.steerTouch = -1;
-    else if (b.action === 'steerR') s.steerTouch = 1;
-    else if (b.action === 'reel') s.reelTouch = true;
+    else if (b.action === 'depthDown') s.lureDepth = Math.min(maxLureDepth(stats()) * (0.5 + 0.5 * s.castPower), s.lureDepth + 0.12);
     else if (b.action === 'pause') { s.paused = !s.paused; say(s.paused ? 'Paused' : 'Back to the water'); }
+    syncPointerState();
     return;
   }
-  if (['shop', 'log', 'help'].includes(s.phase)) return; // panel clicks don't cast
-  mouseDown = true;
+  if (['shop', 'log', 'help'].includes(s.phase)) return;
+  activePointers.set(e.pointerId, 'press');
+  syncPointerState();
   press();
 }
-
-function pointerUp() {
-  mouseDown = false;
-  s.steerTouch = 0;
-  s.reelTouch = false;
-  release();
+function pointerUp(e) {
+  const was = activePointers.get(e.pointerId);
+  activePointers.delete(e.pointerId);
+  syncPointerState();
+  if (was === 'press' && !mouseDown) release();
 }
-
-canvas.addEventListener('mousedown', pointerDown);
-addEventListener('mouseup', pointerUp);
-canvas.addEventListener('touchstart', (e) => { e.preventDefault(); pointerDown(e); }, { passive: false });
-canvas.addEventListener('touchend', (e) => { e.preventDefault(); pointerUp(); }, { passive: false });
-canvas.addEventListener('touchcancel', pointerUp);
+canvas.addEventListener('pointerdown', (e) => { e.preventDefault(); try { canvas.setPointerCapture?.(e.pointerId); } catch { /* synthetic pointer */ } pointerDown(e); });
+canvas.addEventListener('pointerup', pointerUp);
+canvas.addEventListener('pointercancel', pointerUp);
 
 // ---- staged screenshots: HONEST states a player can reach. Log length
 // equals catches, weights/values come from the real formulas, coins obey
@@ -509,8 +547,8 @@ function stage(shot) {
   if (shot === 'bite') {
     // Dawn, Reed Shallows: perch+dace landed, 2-species contract done,
     // third cast of the stretch is biting now.
-    s.spot = 0; s.time = 0; s.day = 1; s.stretchCasts = 2;
-    setup(2, NO_GEAR, 0, 35);
+    s.spot = 0; s.time = 0; s.day = 1; s.stretchCasts = 2; s.weather = weatherFor(1, 0); s.baitCharges = 18;
+    setup(2, NO_GEAR, 0, 21);
     s.contract = contractFor(1, 0); s.contractDone = true; s.contractStart = 0;
     spawnAmbient();
     s.phase = 'bite'; s.interest = 0.95;
@@ -522,10 +560,10 @@ function stage(shot) {
     s.hint = 'BITE! Strike now!';
     splash(760, 300, 20);
   } else if (shot === 'cover') {
-    // Dusk, Gullmere Pier: 5 catches (dawn+noon contracts paid +90),
+    // Dusk, Gullmere Pier: 5 catches (dawn+noon contracts paid +54),
     // first dusk cast hooked a pike, surging at 24 m, tension 66/78.
-    s.spot = 1; s.time = 2; s.day = 1; s.stretchCasts = 0;
-    setup(5, NO_GEAR, 0, 90);
+    s.spot = 1; s.time = 2; s.day = 1; s.stretchCasts = 0; s.weather = { id: 'rain', name: 'Rain', biteMul: 1.35 }; s.baitCharges = 15;
+    setup(5, NO_GEAR, 0, 54);
     s.contract = contractFor(1, 2); s.contractDone = false; s.contractStart = 5;
     spawnAmbient();
     const sp = SPECIES.find((x) => x.id === 'pike');
@@ -536,13 +574,13 @@ function stage(shot) {
     s.hooked = { sp, x: 430 + 24 * 11, y: 512, dir: 1 }; // x matches distance
     s.lineTo = { x: s.hooked.x + 100, y: 506 };
     s.tension01 = 66 / 78; s.rodBend = 0.85;
-    s.hint = 'Hold SPACE / REEL on turn & rest · ease off on surge · A/D steer';
+    s.hint = 'REEL on turn/rest · ease surge · A/D steer';
     splash(s.hooked.x, 300, 18);
   } else if (shot === 'catch') {
     // Night falls as catch #7 (perfect pike) lands: dusk stretch spent,
     // night contract (a fish worth 25+) is now live.
-    s.spot = 1; s.time = 3; s.day = 1; s.stretchCasts = 0;
-    setup(7, NO_GEAR, 0, 90);
+    s.spot = 1; s.time = 3; s.day = 1; s.stretchCasts = 0; s.weather = { id: 'rain', name: 'Rain', biteMul: 1.35 }; s.baitCharges = 14;
+    setup(7, NO_GEAR, 0, 54);
     s.contract = contractFor(1, 3); s.contractDone = false; s.contractStart = 7;
     spawnAmbient();
     s.phase = 'caught';
@@ -556,10 +594,10 @@ function stage(shot) {
     splash(430, 300, 30);
     s.hint = 'SPACE / tap to cast again · B shop · L collection';
   } else if (shot === 'shop') {
-    // Night, Moonwater Deep: eel+koi landed (night contract +40 done),
+    // Night, Moonwater Deep: eel+koi landed (night contract +24 done),
     // rod+reel+lure tier 1 bought for 145, ledger strip shows last fish.
-    s.spot = 2; s.time = 3; s.day = 1; s.stretchCasts = 2;
-    setup(9, { rod: 1, reel: 1, line: 0, lure: 1, bait: 0 }, 55 + 50 + 40, 130);
+    s.spot = 2; s.time = 3; s.day = 1; s.stretchCasts = 2; s.weather = weatherFor(1, 3); s.baitCharges = 12;
+    setup(9, { rod: 1, reel: 1, line: 0, lure: 1, bait: 0 }, 55 + 50 + 40, 96);
     s.contract = contractFor(1, 3); s.contractDone = true; s.contractStart = 7;
     spawnAmbient();
     s.phase = 'shop'; s.shopIndex = 2;
@@ -569,6 +607,16 @@ function stage(shot) {
 
 spawnAmbient();
 const shot = params.get('shot');
+function fitCanvas() {
+  const r = canvas.getBoundingClientRect();
+  s.compact = r.width < 600; // phone portrait: giant touch targets
+  if (shot) return; // staged screenshots stay exactly 1280x720
+  const dpr = Math.min(2, devicePixelRatio || 1);
+  canvas.width = Math.round(1280 * dpr);
+  canvas.height = Math.round(720 * dpr);
+}
+addEventListener('resize', fitCanvas);
+fitCanvas();
 if (shot && ['cover', 'bite', 'catch', 'shop'].includes(shot)) stage(shot);
 
 let last = performance.now();
@@ -577,10 +625,11 @@ function frame(now) {
   last = now;
   if (!shot) update(dt);
   else if (!reduced) s.t += dt * 0.35;
+  ctx.setTransform(canvas.width / 1280, 0, 0, canvas.height / 720, 0, 0);
   drawScene(ctx, s);
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
 
 // Hooks for headless playtests (read-only state + the same input paths).
-window.__moonwater = { state: s, press, release, toAim, buySelected, setSpot, openPanel, closePanel };
+window.__moonwater = { state: s, press, release, toAim, buySelected, buyRefill, setSpot, openPanel, closePanel, activePointers };

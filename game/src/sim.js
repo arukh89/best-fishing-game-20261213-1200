@@ -1,4 +1,4 @@
-// Moonwater Ledger v3 — ONE source of truth. The browser game (main.js)
+// Moonwater Ledger v4 — ONE source of truth. The browser game (main.js)
 // and the headless probe both import these exact functions: species
 // weights, bite interest, fight steps. If the probe says reading beats
 // mashing, it is the played game saying it, not a parallel model.
@@ -23,7 +23,10 @@ export function speciesWeights(spot, time, lureDepth, stats) {
     w *= Math.max(0.12, 1 - Math.abs(sp.depth - lureDepth) * 1.6);
     if (time === 3) w *= stats.nightBoost ** (sp.times[0] === 3 ? 1 : 0.4);
     if (sp.depth >= 0.8) w *= stats.deepBoost;
-    if (sp.value >= 30) w *= 0.17 * stats.rareBoost; // rare stays rare
+    if (sp.id === 'carp' && time === 3) w *= 0.07;
+    if (sp.id === 'koi' && spot === 0) w *= 0.18; // koi haunt deep water, not reeds // carp sleep at night
+    if (sp.value >= 24) w *= 0.08 * stats.rareBoost;
+    if (sp.id === 'sturgeon') w *= 4; // poster fish: rare, not mythical // rare stays rare (eel too)
     else if (sp.value <= 6) w *= 2 - stats.rareBoost * 0.45; // panfish bait
     return w;
   });
@@ -51,11 +54,11 @@ export function fishValue(sp, weight) {
 // Bite interest growth per second while waiting. Shared by game + probe.
 // Jigging helps but has a cooldown in the game, so spam cannot collapse
 // the wait; depth match and bait speed are the real levers.
-export function interestRate(stats, spot, lureDepth, jigging) {
+export function interestRate(stats, spot, lureDepth, jigging, weatherMul = 1) {
   const depthMatch = 1 - Math.abs(SPOTS[spot].depth - lureDepth);
   // v3 pacing: a correct jig rhythm roughly doubles interest growth, so
   // the median wait lands near 3-4s instead of 8-10s. Spam still spooks.
-  return (0.11 + (jigging ? 0.2 : 0)) * stats.biteRate * (0.5 + depthMatch);
+  return (0.11 + (jigging ? 0.2 : 0)) * stats.biteRate * (0.5 + depthMatch) * weatherMul;
 }
 
 // Strike window by behaviour: generous enough for human latency (v2's
@@ -76,7 +79,7 @@ const BEHAVIOUR = {
   nibble: { surgeMul: 0.7, surgeLen: 0.8, steerMul: 0.8, runMul: 0.8 },
   dart: { surgeMul: 1.25, surgeLen: 0.65, steerMul: 1.1, runMul: 1.3 },
   circle: { surgeMul: 1.0, surgeLen: 1.0, steerMul: 1.7, runMul: 1.0 },
-  dive: { surgeMul: 1.1, surgeLen: 1.35, steerMul: 0.9, runMul: 1.15 },
+  dive: { surgeMul: 0.9, surgeLen: 1.35, steerMul: 0.9, runMul: 1.15 },
   jump: { surgeMul: 1.15, surgeLen: 0.9, steerMul: 1.0, runMul: 1.05 },
 };
 
@@ -84,7 +87,7 @@ export function createFight(sp, weight, stats, rng, castReach = 0.7) {
   return {
     sp, weight,
     // The fish starts where the lure landed — cast reach is real distance.
-    distance: 11 + castReach * 17 + sp.size * 6,
+    distance: 16 + castReach * 14 + sp.size * 6, // floor: tap casts still fight
     stamina: 36 + sp.strength * 40,
     tension: 16,
     phase: 'surge',
@@ -120,11 +123,11 @@ export function stepFight(f, dt, input, rng) {
   }
   const strength = f.sp.strength * (0.5 + f.stamina / 120);
   if (f.phase === 'surge') {
-    f.distance += strength * 5.4 * beh.runMul * dt;
+    f.distance += strength * 5.4 * beh.runMul * (input.reel ? 1.4 : 1) * dt;
     // Even easing off, a surge loads the line. Reading is safer, never
     // safe: tension debt carries between surges and strong fish on a
     // hemp line can still snap a careful player who steers late.
-    f.tension += (input.reel ? 60 : 31) * strength * beh.surgeMul * dt;
+    f.tension += (input.reel ? 60 * (f.limit / 78) : 40 * (0.65 + 0.35 * (f.limit / 78))) * strength * beh.surgeMul * dt; // surge penalty scales with line
     if (input.reel) f.surgeReelT += dt;
     // Stamina only burns when the player works the fish — idling lets
     // it run to escape instead of tiring itself out.
@@ -149,7 +152,8 @@ export function stepFight(f, dt, input, rng) {
 
 // Perfect read: barely reeled into surges and never red-lined the line.
 export function isPerfect(f) {
-  return f.surgeReelT < 0.25 && f.peakTension < f.limit * 0.5;
+  // Relative to the fish: a perfect read is rare, not a salary.
+  return f.surgeReelT < 0.12 && f.peakTension < f.limit * (0.28 + 0.08 * f.sp.strength);
 }
 
 // Play one whole cast headlessly with the SAME rules the game runs:
@@ -160,8 +164,10 @@ export function isPerfect(f) {
 // holds the reel; 'idle' casts and does nothing.
 export function simulateCast(rng, spot, time, owned, policy) {
   const stats = gearStats(owned);
-  const lureDepth = Math.min(maxLureDepth(stats), SPOTS[spot].depth + 0.05);
-  const castReach = 0.35 + 0.65 * stats.cast;
+  // Cast power gates the deep shelf: reading charges ~0.9, mashing taps.
+  const power = policy === 'reading' ? 0.9 : policy === 'mashing' ? 0.3 : 0.5;
+  const lureDepth = Math.min(maxLureDepth(stats) * (0.5 + 0.5 * power), SPOTS[spot].depth + 0.05);
+  const castReach = power * (0.55 + 0.45 * stats.cast);
   // waiting phase, 0.1s ticks, max 40s
   let interest = 0.06;
   const biteAt = 0.78 + rng() * 0.3;
