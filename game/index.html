@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Moonwater Ledger — a Gullmere fishing game</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0a1c2c; overflow: hidden; }
+  body { display: grid; place-items: center; font-family: "Segoe UI", system-ui, sans-serif; }
+  canvas {
+    width: min(100vw, calc(100vh * 16 / 9));
+    height: min(100vh, calc(100vw * 9 / 16));
+    display: block;
+    box-shadow: 0 18px 60px rgba(0, 0, 0, 0.55);
+    cursor: pointer;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game" width="1280" height="720" aria-label="Moonwater Ledger fishing game"></canvas>
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>
