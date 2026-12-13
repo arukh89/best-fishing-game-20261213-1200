@@ -1,4 +1,4 @@
-// Moonwater Ledger v2 — the named world: three spots on Gullmere, a day
+// Moonwater Ledger v3 — the named world: three spots on Gullmere, a day
 // clock that actually moves, eight species with distinct silhouettes and
 // fight behaviour, and gear where every slot does a different job.
 export const SPOTS = [

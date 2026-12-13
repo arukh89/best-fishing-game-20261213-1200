@@ -10,7 +10,9 @@ Gullmere Pier, Moonwater Deep), fish through dawn, noon, dusk and night,
 charge a cast, set the lure depth, jig while a shadow circles the lure
 (nibbles are fake — strike only on the bite), then read the fight — reel on
 the turn and the rest, ease off during the surge, steer against the run.
-Mashing snaps the line; even careful reading carries tension risk. Eight
+Mashing snaps the line; even careful reading carries tension risk. A good
+jig rhythm brings the bite in seconds, the strike window forgives human
+latency, and a missed strike only halves the fish's interest. Eight
 species look and behave differently (nibble, dart, circle, dive, jump) and
 fill a collection log with best weights; perfect reads pay +25%. The day
 clock moves with every cast (three casts per stretch), contracts rotate and

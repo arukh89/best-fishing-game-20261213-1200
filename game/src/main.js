@@ -1,4 +1,4 @@
-// Moonwater Ledger v2 — game loop and input. The day clock moves with
+// Moonwater Ledger v3 — game loop and input. The day clock moves with
 // every resolved cast (3 casts per stretch: dawn, noon, dusk, night),
 // contracts rotate and expire with their stretch, a shadow circles the
 // lure before the bite, and every action works by keyboard, mouse and
@@ -7,7 +7,7 @@
 import { SPOTS, TIMES, SPECIES, GEAR, contractFor, gearStats } from './data.js';
 import {
   makeRng, pickSpecies, fishWeight, fishValue, createFight, stepFight,
-  interestRate, maxLureDepth, isPerfect,
+  interestRate, maxLureDepth, isPerfect, biteWindow,
 } from './sim.js';
 import { drawScene, UI_BUTTONS } from './render.js';
 import { ensureAudio, sfx, setMuted } from './audio.js';
@@ -33,7 +33,7 @@ const s = {
   lineTo: null, tension01: 0,
   collection: {}, best: {}, // species id -> count / best weight
   shadow: null, nibbleT: 0, jigCooldown: 0, paused: false, muted: false,
-  steerTouch: 0, reelTouch: false,
+  steerTouch: 0, reelTouch: false, deniedIndex: -1, deniedT: 0,
 };
 let castAnim = null;
 let biteTimer = 0;
@@ -53,8 +53,10 @@ function spawnAmbient() {
   const use = pool.length ? pool : SPECIES.filter((sp) => sp.spots.includes(s.spot));
   for (let i = 0; i < 6; i++) {
     const sp = use[i % use.length];
+    // Lane slots keep ambient fish from stacking on each other.
     s.ambient.push({
-      sp, x: 420 + rng() * 800, y: 380 + sp.depth * 250 + rng() * 40,
+      sp, x: 450 + i * 116 + rng() * 30,
+      y: 402 + (i % 3) * 96 + sp.depth * 36 + rng() * 18,
       dir: rng() < 0.5 ? -1 : 1, speed: 14 + rng() * 26, seed: rng() * 9,
     });
   }
@@ -139,7 +141,7 @@ function landLure() {
 function startBite() {
   s.phase = 'bite';
   const sp = s.shadow ? s.shadow.sp : pickSpecies(rng, s.spot, s.time, s.lureDepth, stats());
-  biteTimer = sp.behaviour === 'dart' || sp.behaviour === 'jump' ? 0.65 : 0.9;
+  biteTimer = biteWindow(sp); // 1.1s dart/jump, 1.4s others
   s.hooked = { sp, x: s.lure.x + 54, y: s.lure.y, dir: -1 };
   splash(s.lure.x, 300, 22);
   sfx.bite();
@@ -228,6 +230,7 @@ function update(dt) {
   if (s.paused) return;
   s.t += dt;
   if (s.messageT > 0) s.messageT -= dt;
+  if (s.deniedT > 0) s.deniedT -= dt;
   if (s.messageT <= 0) s.message = '';
   for (const f of s.ambient) {
     f.x += f.dir * f.speed * dt;
@@ -282,10 +285,19 @@ function update(dt) {
     biteTimer -= dt;
     s.hooked.x += (s.lure.x + 40 - s.hooked.x) * dt * 6;
     s.hooked.y = s.lure.y + Math.sin(s.t * 18) * 5;
-    s.lineTo = { x: s.hooked.x - 44 * s.hooked.sp.size, y: s.hooked.y };
+    s.lineTo = { x: s.hooked.x + s.hooked.dir * 95 * s.hooked.sp.size, y: s.hooked.y };
     s.tension01 = 0.45;
     s.rodBend = 0.55;
-    if (biteTimer <= 0) { say('Too slow — it spat the lure.'); advanceClock(); toAim(); }
+    if (biteTimer <= 0) {
+      // Missed strike: interest halves, the shadow veers off but stays
+      // temptable. No clock advance, no full reset (v3 pacing fix).
+      s.interest = biteAt / 2;
+      s.phase = 'waiting';
+      s.hooked = null;
+      if (s.shadow) s.shadow.dist = 200;
+      say('Too slow — it veers off. Jig to tempt it back!');
+      s.hint = 'W/S lure depth · J / tap jig · wait for the shadow to commit';
+    }
   }
   if (s.phase === 'fight' && s.fight) {
     const f = s.fight;
@@ -299,7 +311,7 @@ function update(dt) {
       ? 300 - Math.abs(Math.sin(s.t * 3.4)) * 86
       : 380 + f.sp.depth * 220 + Math.sin(s.t * 3) * 14;
     s.hooked = { sp: f.sp, x: Math.min(1180, fx), y: fy, dir: f.dir > 0 ? 1 : -1 };
-    s.lineTo = { x: s.hooked.x - s.hooked.dir * 46 * f.sp.size, y: s.hooked.y - 6 };
+    s.lineTo = { x: s.hooked.x + s.hooked.dir * 95 * f.sp.size, y: s.hooked.y - 6 };
     s.tension01 = Math.min(1, f.tension / f.limit);
     s.rodBend = 0.3 + s.tension01 * 0.65;
     if (reeling && (reelClickT -= dt) <= 0) { sfx.reel(); reelClickT = 0.09; }
@@ -339,7 +351,12 @@ function buySelected(index = s.shopIndex) {
   const tier = s.owned[g.id] || 0;
   const next = g.tiers[tier + 1];
   if (!next) { say('Already the best.'); return; }
-  if (s.coins < next.price) { sfx.denied(); say(`Need ${next.price} coins for ${next.name}.`); return; }
+  if (s.coins < next.price) {
+    sfx.denied();
+    s.deniedIndex = index; s.deniedT = 0.9;
+    say(`Need ${next.price} coins for ${next.name} — you have ${s.coins}.`);
+    return;
+  }
   s.coins -= next.price;
   s.owned[g.id] = tier + 1;
   sfx.buy();
@@ -430,7 +447,7 @@ function pointerDown(e) {
     else if (b.action === 'steerL') s.steerTouch = -1;
     else if (b.action === 'steerR') s.steerTouch = 1;
     else if (b.action === 'reel') s.reelTouch = true;
-    else if (b.action === 'pause') { s.paused = !s.paused; }
+    else if (b.action === 'pause') { s.paused = !s.paused; say(s.paused ? 'Paused' : 'Back to the water'); }
     return;
   }
   if (['shop', 'log', 'help'].includes(s.phase)) return; // panel clicks don't cast
@@ -463,11 +480,21 @@ function honestLog(entries) {
 }
 
 function stage(shot) {
-  const setup = (entries, owned, spent, extra = {}) => {
-    s.log = honestLog(entries);
+  // ONE chronological Day 1 across all four shots (v3): bite Dawn
+  // catches 2 -> cover Dusk catches 5 -> catch Night catches 7 ->
+  // shop Night catches 9. Coins/dayWorth/catches only ever rise, every
+  // state reachable in a real session (3 casts per stretch).
+  const DAY_LOG = [['perch', 0.6], ['dace', 0.7], ['trout', 1.4], ['carp', 1.6],
+    ['perch', 0.9], ['trout', 1.2], ['pike', 1.9], ['eel', 1.7], ['koi', 1.3]];
+  const setup = (count, owned, spent, contractBonus) => {
+    s.log = honestLog(DAY_LOG.slice(0, count));
+    if (count >= 7) { // catch #7 was a perfect read: +25% in the log too
+      const pike = SPECIES.find((x) => x.id === 'pike');
+      s.log[6].value = Math.round(fishValue(pike, 1.9) * 1.25);
+    }
     s.catches = s.log.length;
     s.dayCatches = s.catches;
-    s.dayWorth = s.log.reduce((a, e) => a + e.value, 0) + (extra.contractBonus || 0);
+    s.dayWorth = s.log.reduce((a, e) => a + e.value, 0) + contractBonus;
     s.coins = 20 + s.dayWorth - spent;
     s.owned = owned;
     s.collection = {};
@@ -478,64 +505,62 @@ function stage(shot) {
       s.best[sp.id] = Math.max(s.best[sp.id] || 0, e.weight);
     }
   };
-  if (shot === 'cover') {
-    // Dusk at the pier, 6 catches logged, contract (2 species) done.
-    s.spot = 1; s.time = 2; s.day = 1; s.stretchCasts = 1;
-    setup([['perch', 0.6], ['dace', 0.7], ['trout', 1.4], ['carp', 1.6], ['pike', 1.8], ['trout', 1.2]],
-      { rod: 0, reel: 0, line: 0, lure: 0, bait: 0 }, 0, { contractBonus: 30 });
-    s.contract = contractFor(1, 2); s.contractDone = true; s.contractStart = 4;
-    spawnAmbient();
-    const sp = SPECIES.find((x) => x.id === 'trout');
-    s.fight = createFight(sp, 1.5, stats(), makeRng(3), 0.8);
-    s.fight.distance = 34; s.fight.tension = 55; s.fight.phase = 'surge'; s.fight.phaseIdx = 0;
-    s.phase = 'fight';
-    s.fightPhaseLabel = FIGHT_LABELS.surge;
-    s.hooked = { sp, x: 806, y: 252, dir: 1 };
-    s.lineTo = { x: 762, y: 244 };
-    s.tension01 = 55 / 78; s.rodBend = 0.78;
-    s.hint = 'Hold SPACE / REEL on turn & rest · ease off on surge · A/D steer';
-    splash(806, 300, 26);
-  } else if (shot === 'bite') {
+  const NO_GEAR = { rod: 0, reel: 0, line: 0, lure: 0, bait: 0 };
+  if (shot === 'bite') {
+    // Dawn, Reed Shallows: perch+dace landed, 2-species contract done,
+    // third cast of the stretch is biting now.
     s.spot = 0; s.time = 0; s.day = 1; s.stretchCasts = 2;
-    setup([['perch', 0.6], ['dace', 0.7], ['perch', 0.8]],
-      { rod: 0, reel: 0, line: 0, lure: 0, bait: 0 }, 0);
+    setup(2, NO_GEAR, 0, 35);
     s.contract = contractFor(1, 0); s.contractDone = true; s.contractStart = 0;
-    s.dayWorth += 35; s.coins += 35;
     spawnAmbient();
     s.phase = 'bite'; s.interest = 0.95;
     s.lure = { x: 760, y: 470 }; s.lureDepth = 0.52;
     const sp = SPECIES.find((x) => x.id === 'perch');
     s.hooked = { sp, x: 812, y: 462, dir: -1 };
-    s.lineTo = { x: 786, y: 462 };
+    s.lineTo = { x: 760, y: 462 };
     s.tension01 = 0.45; s.rodBend = 0.55;
     s.hint = 'BITE! Strike now!';
     splash(760, 300, 20);
+  } else if (shot === 'cover') {
+    // Dusk, Gullmere Pier: 5 catches (dawn+noon contracts paid +90),
+    // first dusk cast hooked a pike, surging at 24 m, tension 66/78.
+    s.spot = 1; s.time = 2; s.day = 1; s.stretchCasts = 0;
+    setup(5, NO_GEAR, 0, 90);
+    s.contract = contractFor(1, 2); s.contractDone = false; s.contractStart = 5;
+    spawnAmbient();
+    const sp = SPECIES.find((x) => x.id === 'pike');
+    s.fight = createFight(sp, 1.9, stats(), makeRng(3), 0.8);
+    s.fight.distance = 24; s.fight.tension = 66; s.fight.phase = 'surge'; s.fight.phaseIdx = 0;
+    s.phase = 'fight';
+    s.fightPhaseLabel = FIGHT_LABELS.surge;
+    s.hooked = { sp, x: 430 + 24 * 11, y: 512, dir: 1 }; // x matches distance
+    s.lineTo = { x: s.hooked.x + 100, y: 506 };
+    s.tension01 = 66 / 78; s.rodBend = 0.85;
+    s.hint = 'Hold SPACE / REEL on turn & rest · ease off on surge · A/D steer';
+    splash(s.hooked.x, 300, 18);
   } else if (shot === 'catch') {
-    s.spot = 1; s.time = 1; s.day = 1; s.stretchCasts = 0;
-    setup([['perch', 0.6], ['dace', 0.7], ['trout', 1.4], ['carp', 1.6], ['perch', 0.9], ['dace', 0.6], ['pike', 1.9]],
-      { rod: 0, reel: 0, line: 0, lure: 0, bait: 0 }, 0, { contractBonus: 30 });
-    s.contract = contractFor(1, 1); s.contractDone = false; s.contractStart = 6;
+    // Night falls as catch #7 (perfect pike) lands: dusk stretch spent,
+    // night contract (a fish worth 25+) is now live.
+    s.spot = 1; s.time = 3; s.day = 1; s.stretchCasts = 0;
+    setup(7, NO_GEAR, 0, 90);
+    s.contract = contractFor(1, 3); s.contractDone = false; s.contractStart = 7;
     spawnAmbient();
     s.phase = 'caught';
     const sp = SPECIES.find((x) => x.id === 'pike');
     const value = Math.round(fishValue(sp, 1.9) * 1.25);
-    s.log[6].value = value;
-    s.dayWorth += value - fishValue(sp, 1.9);
-    s.coins += value - fishValue(sp, 1.9);
     s.catchCard = { sp, weight: 1.9, value, perfect: true, isNew: true, isRecord: true };
     s.hooked = { sp, x: 430, y: 268, dir: 1 };
-    s.lineTo = { x: 386, y: 260 };
+    s.lineTo = { x: 530, y: 262 };
     s.tension01 = 0.2; s.rodBend = 0.4;
     s.floaters.push({ x: 430, y: 216, text: `+${value}`, life: 1.6 });
     splash(430, 300, 30);
     s.hint = 'SPACE / tap to cast again · B shop · L collection';
   } else if (shot === 'shop') {
-    // Night at the deep, 9 catches, rod+reel+lure tier 1 bought (125 spent).
-    s.spot = 2; s.time = 3; s.day = 1; s.stretchCasts = 1;
-    setup([['perch', 0.6], ['dace', 0.7], ['trout', 1.4], ['carp', 1.6], ['pike', 1.8],
-      ['trout', 1.2], ['pike', 1.9], ['eel', 1.7], ['koi', 1.3]],
-    { rod: 1, reel: 1, line: 0, lure: 1, bait: 0 }, 55 + 50 + 40, { contractBonus: 65 });
-    s.contract = contractFor(1, 3); s.contractDone = true; s.contractStart = 8;
+    // Night, Moonwater Deep: eel+koi landed (night contract +40 done),
+    // rod+reel+lure tier 1 bought for 145, ledger strip shows last fish.
+    s.spot = 2; s.time = 3; s.day = 1; s.stretchCasts = 2;
+    setup(9, { rod: 1, reel: 1, line: 0, lure: 1, bait: 0 }, 55 + 50 + 40, 130);
+    s.contract = contractFor(1, 3); s.contractDone = true; s.contractStart = 7;
     spawnAmbient();
     s.phase = 'shop'; s.shopIndex = 2;
     s.hint = 'Tackle shop — every slot does a different job';

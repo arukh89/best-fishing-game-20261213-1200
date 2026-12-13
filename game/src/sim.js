@@ -1,4 +1,4 @@
-// Moonwater Ledger v2 — ONE source of truth. The browser game (main.js)
+// Moonwater Ledger v3 — ONE source of truth. The browser game (main.js)
 // and the headless probe both import these exact functions: species
 // weights, bite interest, fight steps. If the probe says reading beats
 // mashing, it is the played game saying it, not a parallel model.
@@ -53,7 +53,15 @@ export function fishValue(sp, weight) {
 // the wait; depth match and bait speed are the real levers.
 export function interestRate(stats, spot, lureDepth, jigging) {
   const depthMatch = 1 - Math.abs(SPOTS[spot].depth - lureDepth);
-  return (0.085 + (jigging ? 0.07 : 0)) * stats.biteRate * (0.45 + depthMatch);
+  // v3 pacing: a correct jig rhythm roughly doubles interest growth, so
+  // the median wait lands near 3-4s instead of 8-10s. Spam still spooks.
+  return (0.11 + (jigging ? 0.2 : 0)) * stats.biteRate * (0.5 + depthMatch);
+}
+
+// Strike window by behaviour: generous enough for human latency (v2's
+// 0.65/0.9s made casual players miss 10/10), dart/jump still tighter.
+export function biteWindow(sp) {
+  return sp.behaviour === 'dart' || sp.behaviour === 'jump' ? 1.1 : 1.4;
 }
 
 // Rod reach caps how deep the lure can be worked: a willow switch cannot
@@ -76,8 +84,8 @@ export function createFight(sp, weight, stats, rng, castReach = 0.7) {
   return {
     sp, weight,
     // The fish starts where the lure landed — cast reach is real distance.
-    distance: 16 + castReach * 26 + sp.size * 8,
-    stamina: 55 + sp.strength * 55,
+    distance: 11 + castReach * 17 + sp.size * 6,
+    stamina: 36 + sp.strength * 40,
     tension: 16,
     phase: 'surge',
     phaseIdx: 0,
@@ -112,36 +120,36 @@ export function stepFight(f, dt, input, rng) {
   }
   const strength = f.sp.strength * (0.5 + f.stamina / 120);
   if (f.phase === 'surge') {
-    f.distance += strength * 6.4 * beh.runMul * dt;
+    f.distance += strength * 5.4 * beh.runMul * dt;
     // Even easing off, a surge loads the line. Reading is safer, never
     // safe: tension debt carries between surges and strong fish on a
     // hemp line can still snap a careful player who steers late.
-    f.tension += (input.reel ? 52 : 21) * strength * beh.surgeMul * dt;
+    f.tension += (input.reel ? 60 : 31) * strength * beh.surgeMul * dt;
     if (input.reel) f.surgeReelT += dt;
     // Stamina only burns when the player works the fish — idling lets
     // it run to escape instead of tiring itself out.
     if (input.reel) f.stamina -= 3 * dt;
   } else if (f.phase === 'turn') {
-    f.tension += (input.reel ? 10 : -13) * dt;
-    if (input.reel) { f.distance -= 8 * f.reelPower * dt; f.stamina -= 8 * dt; }
+    f.tension += (input.reel ? 14 : -12) * dt;
+    if (input.reel) { f.distance -= 11.5 * f.reelPower * dt; f.stamina -= 10 * dt; }
   } else { // rest
-    f.tension -= 17 * dt;
-    if (input.reel) { f.distance -= 10 * f.reelPower * dt; f.stamina -= 10 * dt; }
+    f.tension -= 14 * dt;
+    if (input.reel) { f.distance -= 14 * f.reelPower * dt; f.stamina -= 12 * dt; }
   }
-  if (input.steer && input.steer === -f.dir) f.tension -= 15 * beh.steerMul * dt;
+  if (input.steer && input.steer === -f.dir) f.tension -= 12 * beh.steerMul * dt;
   if (input.steer && input.steer === f.dir) f.tension += 7 * dt;
   f.tension = Math.max(0, f.tension);
   f.distance = Math.max(0, f.distance);
   f.peakTension = Math.max(f.peakTension, f.tension);
   if (f.tension >= f.limit) f.done = 'snapped';
   else if (f.distance <= 0.4 || f.stamina <= 0) f.done = 'landed';
-  else if (f.distance > 78) f.done = 'escaped';
+  else if (f.distance > 70) f.done = 'escaped';
   return f;
 }
 
 // Perfect read: barely reeled into surges and never red-lined the line.
 export function isPerfect(f) {
-  return f.surgeReelT < 0.25 && f.peakTension < f.limit * 0.7;
+  return f.surgeReelT < 0.25 && f.peakTension < f.limit * 0.5;
 }
 
 // Play one whole cast headlessly with the SAME rules the game runs:
@@ -173,13 +181,25 @@ export function simulateCast(rng, spot, time, owned, policy) {
     if (policy !== 'idle') interest += interestRate(stats, spot, lureDepth, jigging) * dt;
     else interest += interestRate(stats, spot, lureDepth, false) * dt * 0.55;
   }
-  if (interest < biteAt) return { result: 'no-bite', waited };
+  if (interest < biteAt) return { result: 'no-bite', waited, fightTime: 0, cycle: waited };
   const sp = pickSpecies(rng, spot, time, lureDepth, stats);
-  // hook window: dart/jump fish give less time; idle never strikes
-  const window = sp.behaviour === 'dart' || sp.behaviour === 'jump' ? 0.65 : 0.9;
-  const reaction = policy === 'reading' ? 0.22 + rng() * 0.45
-    : policy === 'mashing' ? 0.3 + rng() * 0.75 : 99;
-  if (reaction > window) return { result: 'missed', sp, waited };
+  // Hook window 1.1/1.4s. A missed strike does not reset the cast: the
+  // fish veers off, interest halves, and it can be tempted back — the
+  // same rule main.js runs. Idle never strikes and eventually loses it.
+  const window = biteWindow(sp);
+  let hooked = false;
+  for (let attempt = 0; attempt < 4 && !hooked; attempt++) {
+    const reaction = policy === 'reading' ? 0.25 + rng() * 0.7
+      : policy === 'mashing' ? 0.35 + rng() * 1.0 : 99;
+    if (reaction <= window) { hooked = true; break; }
+    if (policy === 'idle') break;
+    interest = biteAt / 2;
+    const rate = Math.max(0.05, interestRate(stats, spot, lureDepth, policy === 'reading'));
+    const regrow = (biteAt - interest) / rate;
+    waited += regrow;
+    if (waited > 40) break;
+  }
+  if (!hooked) return { result: 'missed', sp, waited, fightTime: 0, cycle: waited };
   const weight = fishWeight(rng, sp);
   const fight = createFight(sp, weight, stats, rng, castReach);
   let guard = 0;
@@ -201,10 +221,12 @@ export function simulateCast(rng, spot, time, owned, policy) {
         : { reel: false, steer: 0 };
     stepFight(fight, dt, input, rng);
   }
+  const fightTime = guard / 30;
   const perfect = fight.done === 'landed' && isPerfect(fight);
   const base = fishValue(sp, weight);
   return {
-    result: fight.done || 'escaped', sp, weight, waited, spooked,
+    result: fight.done || 'escaped', sp, weight, waited, spooked, fightTime,
+    cycle: waited + fightTime, peakRatio: fight.peakTension / fight.limit,
     perfect, value: perfect ? Math.round(base * 1.25) : base,
   };
 }
